@@ -10,7 +10,7 @@ from ..const import NOTIFY_UUID, WRITE_UUID
 from ..base_devices import BluettiDevice
 from ..utils.privacy import mac_loggable
 from .device_connection import DeviceConnection
-from .encryption import BluettiEncryption, Message, MessageType
+from .encryption import BluettiEncryption, EncryptedFrameBuffer, Message, MessageType
 
 
 class DeviceWriterConfig:
@@ -34,6 +34,7 @@ class DeviceWriter:
         self.polling_lock = lock
         self.connection = connection
         self._encryption = BluettiEncryption()
+        self._frames = EncryptedFrameBuffer()
         self._handshake_complete: asyncio.Event | None = None
 
         address = connection.address if bleak_client is None else bleak_client.address
@@ -127,6 +128,7 @@ class DeviceWriter:
             except Exception:
                 pass
             self._encryption.reset()
+            self._frames.clear()
         try:
             await self.client.disconnect()
         except Exception:
@@ -135,10 +137,14 @@ class DeviceWriter:
     async def _on_encryption_message(self, _sender: int, data: bytearray) -> None:
         """Dispatch each BLE notification to the appropriate handshake handler."""
         message = Message(data)
-        if message.is_pre_key_exchange:
+        if not self._frames.pending and message.is_pre_key_exchange:
             await self._handle_pre_key_message(message)
-        else:
-            await self._handle_encrypted_handshake_message(message)
+            return
+        if self._encryption.unsecure_aes_key is None:
+            self.logger.warning("Received encrypted message before challenge was completed")
+            return
+        for frame in self._frames.feed(data, self._encryption):
+            await self._handle_encrypted_handshake_message(frame)
 
     async def _handle_pre_key_message(self, message: Message) -> None:
         """Handle unencrypted handshake messages: challenge and challenge-accepted."""
@@ -150,14 +156,15 @@ class DeviceWriter:
         elif message.type == MessageType.CHALLENGE_ACCEPTED:
             self.logger.debug("Challenge accepted, starting key exchange")
 
-    async def _handle_encrypted_handshake_message(self, message: Message) -> None:
+    async def _handle_encrypted_handshake_message(self, frame: bytes) -> None:
         """Handle encrypted handshake messages: peer public key and key-accepted."""
-        if self._encryption.unsecure_aes_key is None:
-            self.logger.warning("Received encrypted message before challenge was completed")
-            return
-
         key, iv = self._encryption.getKeyIv()
-        decrypted = Message(self._encryption.aes_decrypt(message.buffer, key, iv))
+        try:
+            decrypted = Message(self._encryption.aes_decrypt(frame, key, iv))
+        except ValueError as err:
+            self.logger.error("Decryption failed: %s", err)
+            self._frames.clear()
+            return
 
         if not decrypted.is_pre_key_exchange:
             return

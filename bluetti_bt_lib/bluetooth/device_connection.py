@@ -9,7 +9,7 @@ from bleak_retry_connector import BleakClientWithServiceCache, establish_connect
 
 from ..const import NOTIFY_UUID, WRITE_UUID
 from ..utils.privacy import mac_loggable
-from .encryption import BluettiEncryption, Message, MessageType
+from .encryption import BluettiEncryption, EncryptedFrameBuffer, Message, MessageType
 
 
 class DeviceConnection:
@@ -26,6 +26,7 @@ class DeviceConnection:
         self._use_encryption = use_encryption
         self._client: BleakClientWithServiceCache | None = None
         self._encryption = BluettiEncryption()
+        self._frames = EncryptedFrameBuffer()
         self._handshake_complete: asyncio.Event | None = None
         self._data_callback: Callable[[bytes], None] | None = None
         self.logger = logging.getLogger(
@@ -59,6 +60,7 @@ class DeviceConnection:
     async def connect(self) -> bool:
         """Scan for device, establish connection, run ECDH handshake if needed."""
         self._encryption.reset()
+        self._frames.clear()
         try:
             device = await self._find_device()
             if device is None:
@@ -85,6 +87,7 @@ class DeviceConnection:
         await self._stop_notifications()
         await self._disconnect_client()
         self._encryption.reset()
+        self._frames.clear()
         self._client = None
 
     async def _find_device(self) -> BLEDevice | None:
@@ -122,11 +125,15 @@ class DeviceConnection:
 
     async def _on_notification(self, _sender: int, data: bytearray) -> None:
         """Route each incoming BLE notification to the right handler."""
+        if self._use_encryption and self._frames.pending:
+            # Continuation of a fragmented frame, never a new plaintext message
+            await self._handle_encrypted_fragment(data)
+            return
         message = Message(data)
         if message.is_pre_key_exchange:
             await self._handle_pre_key_message(message)
         elif self._use_encryption:
-            await self._handle_encrypted_message(message)
+            await self._handle_encrypted_fragment(data)
         else:
             self._dispatch_data(bytes(data))
 
@@ -140,13 +147,23 @@ class DeviceConnection:
         elif message.type == MessageType.CHALLENGE_ACCEPTED:
             self.logger.debug("Challenge accepted, starting key exchange")
 
-    async def _handle_encrypted_message(self, message: Message) -> None:
-        """Decrypt the message, then route to key exchange or data handler."""
+    async def _handle_encrypted_fragment(self, data: bytearray) -> None:
+        """Buffer encrypted notifications until whole frames are available."""
         if self._encryption.unsecure_aes_key is None:
             self.logger.warning("Received encrypted message before challenge completed")
             return
+        for frame in self._frames.feed(data, self._encryption):
+            await self._handle_encrypted_message(frame)
+
+    async def _handle_encrypted_message(self, frame: bytes) -> None:
+        """Decrypt a complete frame, then route to key exchange or data handler."""
         key, iv = self._encryption.getKeyIv()
-        decrypted = Message(self._encryption.aes_decrypt(message.buffer, key, iv))
+        try:
+            decrypted = Message(self._encryption.aes_decrypt(frame, key, iv))
+        except ValueError as err:
+            self.logger.error("Decryption failed: %s", err)
+            self._frames.clear()
+            return
         if decrypted.is_pre_key_exchange:
             await self._handle_encrypted_key_message(decrypted)
         else:

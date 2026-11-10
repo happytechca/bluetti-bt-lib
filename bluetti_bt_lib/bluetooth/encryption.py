@@ -6,6 +6,7 @@ from enum import Enum
 import hashlib
 import logging
 import os
+from typing import List
 import pyasn1.codec.der.decoder as der_decoder
 import pyasn1.codec.der.encoder as der_encoder
 from pyasn1.type import univ
@@ -298,3 +299,53 @@ class BluettiEncryption:
     def reset(self):
         self.peer_pubkey = None
         self.secure_aes_key = None
+
+    def encrypted_frame_length(self, buffer: bytes | bytearray) -> int | None:
+        """Total on-air length of the encrypted frame starting at buffer[0].
+
+        Frame = 2-byte plaintext length + (4-byte IV seed when using the secure
+        key) + ciphertext padded to the AES block size. None until the length
+        header has arrived.
+        """
+        if len(buffer) < 2:
+            return None
+        data_len = (buffer[0] << 8) + buffer[1]
+        _, iv = self.getKeyIv()
+        header_size = 6 if iv is None else 2
+        padded_len = -(-data_len // AES_BLOCK_SIZE) * AES_BLOCK_SIZE
+        return header_size + padded_len
+
+
+class EncryptedFrameBuffer:
+    """Reassembles encrypted frames that arrive split over several BLE notifications.
+
+    Larger responses exceed the BLE MTU and are delivered as multiple
+    notifications; decrypting each one alone fails with
+    "Data not aligned on aes block size" (upstream PR #48).
+    """
+
+    def __init__(self) -> None:
+        self._buffer = bytearray()
+
+    @property
+    def pending(self) -> bool:
+        """True while a partial frame is waiting for more fragments."""
+        return len(self._buffer) > 0
+
+    def clear(self) -> None:
+        self._buffer.clear()
+
+    def feed(self, data: bytes | bytearray, encryption: BluettiEncryption) -> List[bytes]:
+        """Add a notification payload and return every frame it completes."""
+        self._buffer.extend(data)
+        frames: List[bytes] = []
+        while True:
+            expected = encryption.encrypted_frame_length(self._buffer)
+            if expected is None or len(self._buffer) < expected:
+                if self._buffer:
+                    _LOGGER.debug(
+                        "Buffering fragment: %d/%s bytes", len(self._buffer), expected
+                    )
+                return frames
+            frames.append(bytes(self._buffer[:expected]))
+            del self._buffer[:expected]

@@ -7,7 +7,7 @@ from bleak.exc import BleakError
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 
 from .device_connection import DeviceConnection
-from .encryption import BluettiEncryption, Message, MessageType
+from .encryption import BluettiEncryption, EncryptedFrameBuffer, Message, MessageType
 from ..base_devices import BluettiDevice
 from ..const import NOTIFY_UUID, WRITE_UUID
 from ..registers import ReadableRegisters, DeviceRegister
@@ -54,6 +54,7 @@ class DeviceReader:
         self.notify_response = bytearray()
         self.notify_future: asyncio.Future[Any] | None = None
         self.encryption = BluettiEncryption()
+        self.encrypted_frames = EncryptedFrameBuffer()
 
     async def read(
         self, only_registers: List[ReadableRegisters] | None = None, raw: bool = False
@@ -152,6 +153,7 @@ class DeviceReader:
 
             if self.connection is None:
                 self.encryption.reset()
+                self.encrypted_frames.clear()
 
             if not parsed_data:
                 return None
@@ -226,6 +228,8 @@ class DeviceReader:
         self.current_registers = registers
         self.notify_response = bytearray()
         self.notify_future = self.create_future()
+        if self.connection is None:
+            self.encrypted_frames.clear()
 
         command_bytes = self._build_command_bytes(registers)
 
@@ -258,44 +262,55 @@ class DeviceReader:
 
     async def _notification_handler(self, _: int, data: bytearray) -> None:
         """Handle BLE notifications in standalone (non-shared) mode."""
-        self.logger.debug("Got new data")
+        self.logger.debug("Got new data (%d bytes)", len(data))
 
-        if self.config.use_encryption is True:
-            message = Message(data)
+        if self.config.use_encryption is not True:
+            self._on_data(bytes(data))
+            return
 
-            if message.is_pre_key_exchange:
-                message.verify_checksum()
+        message = Message(data)
 
-                if message.type == MessageType.CHALLENGE:
-                    challenge_response = self.encryption.msg_challenge(message)
-                    await self.client.write_gatt_char(WRITE_UUID, challenge_response)
-                    return
+        if not self.encrypted_frames.pending and message.is_pre_key_exchange:
+            message.verify_checksum()
 
-                if message.type == MessageType.CHALLENGE_ACCEPTED:
-                    self.logger.debug("Challenge accepted")
-                    return
+            if message.type == MessageType.CHALLENGE:
+                challenge_response = self.encryption.msg_challenge(message)
+                await self.client.write_gatt_char(WRITE_UUID, challenge_response)
+                return
 
-            if self.encryption.unsecure_aes_key is None:
-                self.logger.error(
-                    "Received encrypted message before key initialization"
-                )
+            if message.type == MessageType.CHALLENGE_ACCEPTED:
+                self.logger.debug("Challenge accepted")
 
-            key, iv = self.encryption.getKeyIv()
-            decrypted = Message(self.encryption.aes_decrypt(message.buffer, key, iv))
+            return
 
-            if decrypted.is_pre_key_exchange:
-                decrypted.verify_checksum()
+        if self.encryption.unsecure_aes_key is None:
+            self.logger.error("Received encrypted message before key initialization")
+            return
 
-                if decrypted.type == MessageType.PEER_PUBKEY:
-                    peer_pubkey_response = self.encryption.msg_peer_pubkey(decrypted)
-                    await self.client.write_gatt_char(WRITE_UUID, peer_pubkey_response)
-                    return
+        for frame in self.encrypted_frames.feed(data, self.encryption):
+            await self._handle_encrypted_frame(frame)
 
-                if decrypted.type == MessageType.PUBKEY_ACCEPTED:
-                    self.encryption.msg_key_accepted(decrypted)
-                    return
+    async def _handle_encrypted_frame(self, frame: bytes) -> None:
+        """Decrypt one complete frame in standalone mode and route it."""
+        key, iv = self.encryption.getKeyIv()
+        try:
+            decrypted = Message(self.encryption.aes_decrypt(frame, key, iv))
+        except ValueError as e:
+            self.logger.error("Decryption failed: %s", e)
+            self.encrypted_frames.clear()
+            return
 
-            # Handle as Modbus data response
-            data = decrypted.buffer
+        if decrypted.is_pre_key_exchange:
+            decrypted.verify_checksum()
 
-        self._on_data(bytes(data))
+            if decrypted.type == MessageType.PEER_PUBKEY:
+                peer_pubkey_response = self.encryption.msg_peer_pubkey(decrypted)
+                await self.client.write_gatt_char(WRITE_UUID, peer_pubkey_response)
+                return
+
+            if decrypted.type == MessageType.PUBKEY_ACCEPTED:
+                self.encryption.msg_key_accepted(decrypted)
+            return
+
+        # Handle as Modbus data response
+        self._on_data(bytes(decrypted.buffer))
