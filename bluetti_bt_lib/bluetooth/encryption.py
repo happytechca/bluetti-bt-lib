@@ -75,6 +75,21 @@ def der_to_raw_ecdsa(sig):
     return b"".join([int.to_bytes(int(x), 0x20, "big") for x in seq])
 
 
+def _raw_signature_layouts(signature: bytes):
+    """The raw r||s layouts a device may send, as (description, 64-byte r||s).
+
+    Some firmware (seen on AP300) writes r or s without its leading zero byte
+    when the value is below 2^248 (1 in 256 signatures each): that value takes
+    31 bytes, everything after it moves one byte left, and the last byte is
+    padding. Each layout is still checked against the full signature, so this
+    only re-reads the same bytes; it accepts nothing the device didn't sign.
+    """
+    yield "as sent", signature
+    yield "short s", signature[:32] + b"\x00" + signature[32:63]
+    yield "short r", b"\x00" + signature[:63]
+    yield "short r and s", b"\x00" + signature[:31] + b"\x00" + signature[31:62]
+
+
 def verify_and_extract_signed_data(message, signed_data_suffix: bytes | None):
     # 64 bytes of data
     # 64 bytes of signature
@@ -82,19 +97,20 @@ def verify_and_extract_signed_data(message, signed_data_suffix: bytes | None):
         raise ValueError("Unexpected message length")
 
     data = message[:64]
-    signature = message[64:]
+    signature = bytes(message[64:])
     signed_data = data.tobytes() + signed_data_suffix
-    der_signature = raw_ecdsa_to_der(signature)
-    try:
-        key_bytes = bytes.fromhex(PUBLIC_KEY_K2)
-        serialization.load_der_public_key(key_bytes).verify(
-            der_signature, signed_data, ec.ECDSA(hashes.SHA256())
-        )
-        _LOGGER.debug("Signature OK")
-    except InvalidSignature:
-        raise
+    public_key = serialization.load_der_public_key(bytes.fromhex(PUBLIC_KEY_K2))
+    for layout, raw in _raw_signature_layouts(signature):
+        try:
+            public_key.verify(
+                raw_ecdsa_to_der(raw), signed_data, ec.ECDSA(hashes.SHA256())
+            )
+        except InvalidSignature:
+            continue
+        _LOGGER.debug("Signature OK (%s)", layout)
+        return data
 
-    return data
+    raise InvalidSignature()
 
 
 def pubkey_from_bytes(data):
